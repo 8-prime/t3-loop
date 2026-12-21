@@ -65,6 +65,15 @@ pub struct Guardrails {
     pub manual_settle_counts_as_failure: bool,
     /// Only start iterations inside these local-time windows (e.g. nightly).
     pub schedule: Option<Schedule>,
+    /// Run up to this many iterations in one thread before starting a fresh one.
+    /// The next iteration reuses the thread (and its loaded context) when the agent
+    /// reports `continue` and no thread limit is reached. `None` or `1` means a
+    /// fresh thread per iteration.
+    pub max_iterations_per_thread: Option<u32>,
+    /// Start a fresh thread once the current one has this many timeline items.
+    /// Item count is the size proxy t3code exposes; one item is roughly one tool
+    /// call or message, about 2k tokens of context on average.
+    pub max_thread_items: Option<u32>,
 }
 
 impl Guardrails {
@@ -86,6 +95,8 @@ impl Default for Guardrails {
             max_iterations_per_day: None,
             manual_settle_counts_as_failure: false,
             schedule: None,
+            max_iterations_per_thread: Some(3),
+            max_thread_items: Some(45),
         }
     }
 }
@@ -125,6 +136,9 @@ pub struct Loop {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
+    /// Thread of the last finished iteration, kept unsettled so the next iteration
+    /// can continue in it. Cleared once the thread is settled or reused.
+    pub reuse_thread_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +229,8 @@ pub struct Iteration {
     pub state: IterationState,
     pub outcome: Option<Outcome>,
     pub summary: Option<String>,
+    /// The agent asked for the next iteration to start in a fresh thread.
+    pub fresh_thread: bool,
     pub created_at: DateTime<Utc>,
     pub reported_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,

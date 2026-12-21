@@ -24,6 +24,9 @@ pub struct ThreadInfo {
     pub settled: bool,
     pub archived: bool,
     pub link: Option<String>,
+    /// Timeline items in the thread (messages, tool calls…). The only size signal
+    /// t3code exposes; used as a proxy for how much context the agent carries.
+    pub item_count: Option<u32>,
 }
 
 impl ThreadInfo {
@@ -164,6 +167,7 @@ pub mod fake {
                         settled: false,
                         archived: false,
                         link: None,
+                        item_count: Some(1),
                     },
                     messages: vec![req.message],
                 },

@@ -23,6 +23,8 @@ export interface Guardrails {
   max_iterations_per_day: number | null;
   manual_settle_counts_as_failure: boolean;
   schedule: Schedule | null;
+  max_iterations_per_thread: number | null;
+  max_thread_items: number | null;
 }
 
 export interface ThreadOptions {
@@ -140,4 +142,6 @@ export const defaultGuardrails = (): Guardrails => ({
   max_iterations_per_day: null,
   manual_settle_counts_as_failure: false,
   schedule: null,
+  max_iterations_per_thread: 3,
+  max_thread_items: 45,
 });

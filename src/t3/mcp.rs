@@ -385,6 +385,10 @@ impl T3 for McpClient {
             settled: t.get("settled").and_then(Value::as_bool).unwrap_or(false),
             archived: t.get("archived").and_then(Value::as_bool).unwrap_or(false),
             link: str_field(t, "link"),
+            item_count: t
+                .get("itemCount")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok()),
         }))
     }
 

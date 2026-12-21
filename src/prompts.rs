@@ -4,6 +4,7 @@ use crate::layout;
 
 const SETUP: &str = include_str!("../templates/setup_prompt.md");
 const ITERATION: &str = include_str!("../templates/iteration_prompt.md");
+const CONTINUATION: &str = include_str!("../templates/continuation_prompt.md");
 
 fn render(template: &str, vars: &[(&str, &str)]) -> String {
     let mut out = template.to_owned();
@@ -48,6 +49,26 @@ pub fn iteration(
     )
 }
 
+/// The message that starts an iteration inside a thread kept from the previous one.
+pub fn continuation(
+    loop_name: &str,
+    number: u32,
+    layout_dir: &str,
+    report_url: &str,
+    report_token: &str,
+) -> String {
+    render(
+        CONTINUATION,
+        &[
+            ("loop_name", loop_name),
+            ("iteration", &number.to_string()),
+            ("layout_dir", layout_dir),
+            ("report_url", report_url),
+            ("report_token", report_token),
+        ],
+    )
+}
+
 pub fn setup_invalid(problems: &[String]) -> String {
     let list = problems
         .iter()
@@ -74,5 +95,9 @@ mod tests {
         assert!(!i.contains("{{"), "{i}");
         assert!(i.contains("Bearer tok"));
         assert!(i.contains("iteration **3**"));
+        let c = continuation("demo", 4, ".t3loop", "http://x/v1/report", "tok2");
+        assert!(!c.contains("{{"), "{c}");
+        assert!(c.contains("Bearer tok2"));
+        assert!(c.contains("iteration **4**"));
     }
 }
