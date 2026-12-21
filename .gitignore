@@ -1,0 +1,7 @@
+/target
+*.sqlite
+*.sqlite-*
+/data
+t3loop.toml
+/web/node_modules
+/web/dist

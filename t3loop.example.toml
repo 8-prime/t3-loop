@@ -1,0 +1,31 @@
+# Copy to t3loop.toml (or point T3LOOP_CONFIG at it). Every value shown is optional.
+
+listen = "0.0.0.0:7373"
+
+# URL agents running *inside t3code* use to reach t3loop. Goes into the report callback.
+public_url = "http://t3loop:7373"
+
+# URL the user's browser uses to reach t3loop (OAuth callback). Defaults to public_url.
+# browser_url = "http://localhost:7373"
+
+database = "/data/t3loop.sqlite"
+poll_interval_secs = 10
+
+# Protects /v1/loops/*. Leave unset only on a private network.
+# api_token = "change-me"
+
+layout_dir = ".t3loop"
+
+[t3]
+url = "http://t3code:3773"
+# URL the user's browser uses to reach t3code (OAuth consent page). Defaults to url.
+# browser_url = "http://localhost:3773"
+# Static MCP credential. Without it, open <browser_url>/oauth/start once to connect.
+# token = "…"
+# Link template for threads in the dashboard. Placeholders: {base}, {project_id}, {thread_id}.
+# thread_url = "{base}/{thread_id}"
+
+# Map t3code workspace paths to where the sidecar mounts them (for layout validation).
+# [[path_map]]
+# from = "/workspace"
+# to = "/workspace"

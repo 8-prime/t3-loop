@@ -1,0 +1,37 @@
+[package]
+name = "t3loop"
+version = "0.1.0"
+edition = "2024"
+description = "Guardrailed agent-loop orchestration sidecar for t3code"
+license = "MIT"
+
+[[bin]]
+name = "t3loop"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+axum = "0.8.9"
+base64 = "0.23.1"
+chrono = { version = "0.4.46", features = ["serde"] }
+chrono-tz = "0.10.4"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+mime_guess = "2.0.5"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "form", "query"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+rust-embed = "8.14.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+thiserror = "2"
+tokio = { version = "1.55.0", features = ["full"] }
+toml = "1.2.3"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
