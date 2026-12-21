@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS loops (
     last_error           TEXT,
     created_at           TEXT NOT NULL,
     updated_at           TEXT NOT NULL,
-    started_at           TEXT
+    started_at           TEXT,
+    reuse_thread_id      TEXT
 );
 
 CREATE TABLE IF NOT EXISTS iterations (
@@ -49,6 +50,7 @@ CREATE TABLE IF NOT EXISTS iterations (
     state       TEXT NOT NULL,
     outcome     TEXT,
     summary     TEXT,
+    fresh_thread INTEGER NOT NULL DEFAULT 0,
     created_at  TEXT NOT NULL,
     reported_at TEXT,
     finished_at TEXT,
@@ -65,10 +67,10 @@ CREATE TABLE IF NOT EXISTS kv (
 
 const LOOP_COLS: &str = "id, name, project_id, brief, workspace_root, state, state_reason, \
     setup_thread_id, guardrails, thread_options, consecutive_failures, last_error, \
-    created_at, updated_at, started_at, setup_attempt";
+    created_at, updated_at, started_at, setup_attempt, reuse_thread_id";
 
 const ITER_COLS: &str = "id, loop_id, number, thread_id, token, state, outcome, summary, \
-    created_at, reported_at, finished_at";
+    created_at, reported_at, finished_at, fresh_thread";
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -111,7 +113,7 @@ impl Store {
         let options = serde_json::to_string(&l.thread_options)?;
         self.with(|c| {
             c.execute(
-                &format!("INSERT INTO loops ({LOOP_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)"),
+                &format!("INSERT INTO loops ({LOOP_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"),
                 params![
                     l.id,
                     l.name,
@@ -129,6 +131,7 @@ impl Store {
                     ts(l.updated_at),
                     l.started_at.map(ts),
                     l.setup_attempt,
+                    l.reuse_thread_id,
                 ],
             )
         })?;
@@ -143,7 +146,8 @@ impl Store {
             c.execute(
                 "UPDATE loops SET name=?2, brief=?3, workspace_root=?4, state=?5, state_reason=?6, \
                  setup_thread_id=?7, guardrails=?8, thread_options=?9, consecutive_failures=?10, \
-                 last_error=?11, updated_at=?12, started_at=?13, setup_attempt=?14 WHERE id=?1",
+                 last_error=?11, updated_at=?12, started_at=?13, setup_attempt=?14, \
+                 reuse_thread_id=?15 WHERE id=?1",
                 params![
                     l.id,
                     l.name,
@@ -159,6 +163,7 @@ impl Store {
                     ts(Utc::now()),
                     l.started_at.map(ts),
                     l.setup_attempt,
+                    l.reuse_thread_id,
                 ],
             )
         })?;
@@ -197,7 +202,7 @@ impl Store {
     pub fn insert_iteration(&self, it: &Iteration) -> Result<()> {
         self.with(|c| {
             c.execute(
-                &format!("INSERT INTO iterations ({ITER_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"),
+                &format!("INSERT INTO iterations ({ITER_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)"),
                 params![
                     it.id,
                     it.loop_id,
@@ -210,6 +215,7 @@ impl Store {
                     ts(it.created_at),
                     it.reported_at.map(ts),
                     it.finished_at.map(ts),
+                    it.fresh_thread,
                 ],
             )
         })?;
@@ -220,7 +226,7 @@ impl Store {
         self.with(|c| {
             c.execute(
                 "UPDATE iterations SET thread_id=?2, state=?3, outcome=?4, summary=?5, \
-                 reported_at=?6, finished_at=?7 WHERE id=?1",
+                 reported_at=?6, finished_at=?7, fresh_thread=?8 WHERE id=?1",
                 params![
                     it.id,
                     it.thread_id,
@@ -229,6 +235,7 @@ impl Store {
                     it.summary,
                     it.reported_at.map(ts),
                     it.finished_at.map(ts),
+                    it.fresh_thread,
                 ],
             )
         })?;
@@ -280,6 +287,17 @@ impl Store {
                 row_to_iteration,
             )
             .optional()
+        })
+    }
+
+    /// Iterations that ran in this thread.
+    pub fn count_iterations_on_thread(&self, thread_id: &str) -> Result<u32> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM iterations WHERE thread_id=?1",
+                [thread_id],
+                |r| r.get(0),
+            )
         })
     }
 
@@ -338,6 +356,14 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             "ALTER TABLE loops ADD COLUMN setup_attempt INTEGER NOT NULL DEFAULT 0",
         )?;
     }
+    if !has_column("loops", "reuse_thread_id")? {
+        conn.execute_batch("ALTER TABLE loops ADD COLUMN reuse_thread_id TEXT")?;
+    }
+    if !has_column("iterations", "fresh_thread")? {
+        conn.execute_batch(
+            "ALTER TABLE iterations ADD COLUMN fresh_thread INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
     Ok(())
 }
 
@@ -385,6 +411,7 @@ fn row_to_loop(r: &Row<'_>) -> rusqlite::Result<Loop> {
         updated_at: parse_ts(r.get(13)?)?,
         started_at: parse_opt_ts(r.get(14)?)?,
         setup_attempt: r.get(15)?,
+        reuse_thread_id: r.get(16)?,
     })
 }
 
@@ -406,5 +433,45 @@ fn row_to_iteration(r: &Row<'_>) -> rusqlite::Result<Iteration> {
         created_at: parse_ts(r.get(8)?)?,
         reported_at: parse_opt_ts(r.get(9)?)?,
         finished_at: parse_opt_ts(r.get(10)?)?,
+        fresh_thread: r.get(11)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A database written by the version before thread reuse still opens, and its
+    /// loops pick up the thread-reuse defaults.
+    #[test]
+    fn migrates_pre_reuse_database() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE loops (id TEXT PRIMARY KEY, name TEXT NOT NULL, project_id TEXT NOT NULL, \
+             brief TEXT NOT NULL, workspace_root TEXT NOT NULL, state TEXT NOT NULL, state_reason TEXT, \
+             setup_thread_id TEXT, setup_attempt INTEGER NOT NULL DEFAULT 0, guardrails TEXT NOT NULL, \
+             thread_options TEXT NOT NULL, consecutive_failures INTEGER NOT NULL DEFAULT 0, last_error TEXT, \
+             created_at TEXT NOT NULL, updated_at TEXT NOT NULL, started_at TEXT);
+             CREATE TABLE iterations (id TEXT PRIMARY KEY, loop_id TEXT NOT NULL REFERENCES loops(id) ON DELETE CASCADE, \
+             number INTEGER NOT NULL, thread_id TEXT, token TEXT NOT NULL UNIQUE, state TEXT NOT NULL, outcome TEXT, \
+             summary TEXT, created_at TEXT NOT NULL, reported_at TEXT, finished_at TEXT, UNIQUE (loop_id, number));
+             INSERT INTO loops VALUES ('l1','demo','p1','b','/w','running',NULL,'s1',0, \
+             '{\"max_iterations\":null,\"max_consecutive_failures\":3,\"deadline\":null,\"cooldown_secs\":0,\
+             \"max_iterations_per_day\":null,\"manual_settle_counts_as_failure\":false,\"schedule\":null}', \
+             '{}',0,NULL,'2026-12-21T12:00:00.000000Z','2026-12-21T12:00:00.000000Z',NULL);
+             INSERT INTO iterations VALUES ('i1','l1',1,'t1','tok','finished','continue','s', \
+             '2026-12-21T12:00:00.000000Z',NULL,'2026-12-21T12:10:00.000000Z');",
+        )
+        .unwrap();
+        let store = Store::init(conn).unwrap();
+        let l = store.get_loop("l1").unwrap().unwrap();
+        assert_eq!(l.guardrails.max_iterations_per_thread, Some(3));
+        assert_eq!(l.guardrails.max_thread_items, Some(45));
+        assert_eq!(l.reuse_thread_id, None);
+        let it = store.last_iteration("l1").unwrap().unwrap();
+        assert!(!it.fresh_thread);
+        store.update_loop(&l).unwrap();
+        store.update_iteration(&it).unwrap();
+        assert_eq!(store.count_iterations_on_thread("t1").unwrap(), 1);
+    }
 }

@@ -19,8 +19,13 @@ use crate::{
     model::{Guardrails, Iteration, IterationState, Loop, LoopState, Outcome, ThreadOptions},
     prompts,
     store::Store,
-    t3::{LaunchRequest, OrganizeAction, T3},
+    t3::{LaunchRequest, OrganizeAction, T3, ThreadInfo},
 };
+
+enum Blocked {
+    Halt(String),
+    Wait(String),
+}
 
 pub struct Engine {
     pub store: Store,
@@ -143,6 +148,7 @@ impl Engine {
             created_at: now,
             updated_at: now,
             started_at: None,
+            reuse_thread_id: None,
         };
         self.store.insert_loop(&l)?;
         if req.skip_setup {
@@ -256,6 +262,7 @@ impl Engine {
         token: &str,
         outcome: Outcome,
         summary: Option<String>,
+        fresh_thread: bool,
     ) -> Result<Iteration, ReportError> {
         if !outcome.is_reportable() {
             return Err(ReportError::NotReportable(outcome.as_str()));
@@ -276,6 +283,7 @@ impl Engine {
         it.state = IterationState::Reported;
         it.outcome = Some(outcome);
         it.summary = summary;
+        it.fresh_thread = fresh_thread;
         it.reported_at = Some(Utc::now());
         self.store.update_iteration(&it)?;
         tracing::info!(loop_id = %it.loop_id, iteration = it.number, outcome = outcome.as_str(), "iteration reported");
@@ -301,7 +309,9 @@ impl Engine {
             match l.state {
                 LoopState::SettingUp => self.reconcile_setup(&mut l).await?,
                 LoopState::Running => self.maybe_launch_iteration(&mut l).await?,
-                LoopState::Paused | LoopState::Completed | LoopState::Halted => {}
+                LoopState::Paused | LoopState::Completed | LoopState::Halted => {
+                    self.release_thread(&mut l).await?
+                }
             }
         }
         if had_error {
@@ -404,10 +414,17 @@ impl Engine {
                 if thread.is_busy() {
                     return Ok(()); // let the agent finish its turn
                 }
-                if !thread.settled {
+                let outcome = it.outcome.unwrap_or(Outcome::Continue);
+                if outcome == Outcome::Continue
+                    && l.state == LoopState::Running
+                    && self.can_reuse(l, &it, &thread)?
+                {
+                    // Keep the thread open; the next iteration continues in it.
+                    tracing::info!(loop_id = %l.id, iteration = it.number, %thread_id, "keeping thread for the next iteration");
+                    l.reuse_thread_id = Some(thread_id);
+                } else if !thread.settled {
                     self.t3.organize(&thread_id, OrganizeAction::Settle).await?;
                 }
-                let outcome = it.outcome.unwrap_or(Outcome::Continue);
                 self.finish(l, it, outcome)
             }
             IterationState::Active if thread.settled => {
@@ -448,54 +465,16 @@ impl Engine {
     }
 
     async fn maybe_launch_iteration(&self, l: &mut Loop) -> Result<()> {
-        let g = &l.guardrails;
+        if let Some(blocked) = self.launch_blocked(l)? {
+            // Do not keep a thread waiting (its prompt cache expires anyway).
+            self.release_thread(l).await?;
+            return match blocked {
+                Blocked::Halt(reason) => self.halt(l, reason),
+                Blocked::Wait(reason) => self.waiting(l, reason),
+            };
+        }
         let now = Utc::now();
-        if let Some(deadline) = g.deadline
-            && now >= deadline
-        {
-            return self.halt(l, format!("deadline {deadline} passed"));
-        }
-        let finished = self.store.count_iterations(&l.id)?;
-        if let Some(max) = g.max_iterations
-            && finished >= max
-        {
-            return self.halt(l, format!("reached max_iterations ({max})"));
-        }
-        if let Some(max) = g.max_consecutive_failures
-            && l.consecutive_failures >= max
-        {
-            return self.halt(
-                l,
-                format!("{} consecutive failed iterations", l.consecutive_failures),
-            );
-        }
-        if let Some(schedule) = &g.schedule
-            && let Some(reason) = schedule.blocked_reason(now)?
-        {
-            return self.waiting(l, reason);
-        }
-        if let Some(per_day) = g.max_iterations_per_day {
-            let started = self
-                .store
-                .count_iterations_since(&l.id, now - chrono::Duration::hours(24))?;
-            if started >= per_day {
-                return self.waiting(
-                    l,
-                    format!("throttled: {per_day} iterations in the last 24h"),
-                );
-            }
-        }
-        if g.cooldown_secs > 0
-            && let Some(last) = self.store.last_iteration(&l.id)?
-            && let Some(done) = last.finished_at
-        {
-            let ready_at = done + chrono::Duration::seconds(g.cooldown_secs as i64);
-            if now < ready_at {
-                return self.waiting(l, format!("cooling down until {ready_at}"));
-            }
-        }
-
-        let number = finished + 1;
+        let number = self.store.count_iterations(&l.id)? + 1;
         let mut it = Iteration {
             id: Uuid::new_v4().to_string(),
             loop_id: l.id.clone(),
@@ -505,6 +484,7 @@ impl Engine {
             state: IterationState::Launching,
             outcome: None,
             summary: None,
+            fresh_thread: false,
             created_at: now,
             reported_at: None,
             finished_at: None,
@@ -517,7 +497,123 @@ impl Engine {
         self.launch(l, &mut it).await
     }
 
-    async fn launch(&self, l: &Loop, it: &mut Iteration) -> Result<()> {
+    /// Why no iteration may start right now, if anything stops it.
+    fn launch_blocked(&self, l: &Loop) -> Result<Option<Blocked>> {
+        let g = &l.guardrails;
+        let now = Utc::now();
+        if let Some(deadline) = g.deadline
+            && now >= deadline
+        {
+            return Ok(Some(Blocked::Halt(format!("deadline {deadline} passed"))));
+        }
+        let finished = self.store.count_iterations(&l.id)?;
+        if let Some(max) = g.max_iterations
+            && finished >= max
+        {
+            return Ok(Some(Blocked::Halt(format!(
+                "reached max_iterations ({max})"
+            ))));
+        }
+        if let Some(max) = g.max_consecutive_failures
+            && l.consecutive_failures >= max
+        {
+            return Ok(Some(Blocked::Halt(format!(
+                "{} consecutive failed iterations",
+                l.consecutive_failures
+            ))));
+        }
+        if let Some(schedule) = &g.schedule
+            && let Some(reason) = schedule.blocked_reason(now)?
+        {
+            return Ok(Some(Blocked::Wait(reason)));
+        }
+        if let Some(per_day) = g.max_iterations_per_day {
+            let started = self
+                .store
+                .count_iterations_since(&l.id, now - chrono::Duration::hours(24))?;
+            if started >= per_day {
+                return Ok(Some(Blocked::Wait(format!(
+                    "throttled: {per_day} iterations in the last 24h"
+                ))));
+            }
+        }
+        if g.cooldown_secs > 0
+            && let Some(last) = self.store.last_iteration(&l.id)?
+            && let Some(done) = last.finished_at
+        {
+            let ready_at = done + chrono::Duration::seconds(g.cooldown_secs as i64);
+            if now < ready_at {
+                return Ok(Some(Blocked::Wait(format!(
+                    "cooling down until {ready_at}"
+                ))));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Whether the next iteration may continue in the thread that just reported.
+    fn can_reuse(&self, l: &Loop, it: &Iteration, thread: &ThreadInfo) -> Result<bool> {
+        let g = &l.guardrails;
+        if it.fresh_thread || thread.settled || thread.archived {
+            return Ok(false);
+        }
+        if let (Some(max), Some(items)) = (g.max_thread_items, thread.item_count)
+            && items >= max
+        {
+            return Ok(false);
+        }
+        Ok(match g.max_iterations_per_thread {
+            Some(max) => self.store.count_iterations_on_thread(&thread.id)? < max,
+            None => true,
+        })
+    }
+
+    /// Settle a thread kept for reuse when no iteration will continue in it.
+    async fn release_thread(&self, l: &mut Loop) -> Result<()> {
+        let Some(thread_id) = l.reuse_thread_id.clone() else {
+            return Ok(());
+        };
+        if let Some(t) = self.t3.thread(&thread_id).await?
+            && !t.settled
+            && !t.archived
+        {
+            self.t3.organize(&thread_id, OrganizeAction::Settle).await?;
+        }
+        tracing::info!(loop_id = %l.id, %thread_id, "released kept thread");
+        l.reuse_thread_id = None;
+        self.store.update_loop(l)
+    }
+
+    async fn launch(&self, l: &mut Loop, it: &mut Iteration) -> Result<()> {
+        if let Some(thread_id) = l.reuse_thread_id.clone() {
+            match self.t3.thread(&thread_id).await? {
+                // The user is talking in it; try again on the next tick.
+                Some(t) if t.is_busy() => return Ok(()),
+                Some(t) if !t.settled && !t.archived => {
+                    let message = prompts::continuation(
+                        &l.name,
+                        it.number,
+                        &self.cfg.layout_dir,
+                        &self.cfg.report_url(),
+                        &it.token,
+                    );
+                    self.t3
+                        .send_message(&thread_id, &message)
+                        .await
+                        .with_context(|| format!("continuing iteration {}", it.number))?;
+                    tracing::info!(loop_id = %l.id, iteration = it.number, %thread_id, "iteration continues in kept thread");
+                    l.reuse_thread_id = None;
+                    self.store.update_loop(l)?;
+                    return self.mark_launched(it, thread_id);
+                }
+                // Settled, archived or deleted by the user: start fresh.
+                _ => {
+                    l.reuse_thread_id = None;
+                    self.store.update_loop(l)?;
+                }
+            }
+        }
         let message = prompts::iteration(
             &l.name,
             it.number,
@@ -538,6 +634,10 @@ impl Engine {
             .await
             .with_context(|| format!("launching iteration {}", it.number))?;
         tracing::info!(loop_id = %l.id, iteration = it.number, %thread_id, "iteration launched");
+        self.mark_launched(it, thread_id)
+    }
+
+    fn mark_launched(&self, it: &mut Iteration, thread_id: String) -> Result<()> {
         it.thread_id = Some(thread_id);
         // A fast agent may already have reported between launch and now.
         if let Some(current) = self.store.iteration_by_token(&it.token)?
@@ -546,6 +646,7 @@ impl Engine {
             it.state = current.state;
             it.outcome = current.outcome;
             it.summary = current.summary;
+            it.fresh_thread = current.fresh_thread;
             it.reported_at = current.reported_at;
         } else {
             it.state = IterationState::Active;
@@ -676,8 +777,9 @@ mod tests {
 
         // Agent reports while still mid-turn: not settled until the turn ends.
         fake.set(&thread1, |t| t.info.status = "running".into());
+        // The agent asks for a fresh thread, so this one is settled.
         engine
-            .report(&token, Outcome::Continue, Some("did T-001".into()))
+            .report(&token, Outcome::Continue, Some("did T-001".into()), true)
             .unwrap();
         engine.tick().await;
         assert!(!fake.get(&thread1).info.settled);
@@ -694,12 +796,12 @@ mod tests {
 
         // Old token cannot be reused for a different outcome.
         assert!(matches!(
-            engine.report(&token, Outcome::Complete, None),
+            engine.report(&token, Outcome::Complete, None, false),
             Err(ReportError::AlreadyReported(_))
         ));
 
         engine
-            .report(&token2, Outcome::Complete, Some("all done".into()))
+            .report(&token2, Outcome::Complete, Some("all done".into()), false)
             .unwrap();
         fake.set(it2.thread_id.as_ref().unwrap(), |t| {
             t.info.status = "completed".into()
@@ -730,7 +832,7 @@ mod tests {
             .open_iteration(loop_id)
             .unwrap()
             .expect("iteration launched");
-        engine.report(&it.token, outcome, None).unwrap();
+        engine.report(&it.token, outcome, None, false).unwrap();
         fake.set(it.thread_id.as_ref().unwrap(), |t| {
             t.info.status = "completed".into()
         });
@@ -769,7 +871,109 @@ mod tests {
         engine.tick().await;
         let l = engine.store.get_loop(&id).unwrap().unwrap();
         assert_eq!(l.state, LoopState::Halted);
+        // Both iterations ran in one thread, which is settled on halt.
+        assert_eq!(fake.count(), 1);
+        assert!(l.reuse_thread_id.is_none());
+        let its = engine.store.list_iterations(&id).unwrap();
+        assert!(fake.get(its[0].thread_id.as_ref().unwrap()).info.settled);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reuses_thread_up_to_limit() {
+        let (engine, fake, id, root) = running_loop(Guardrails::default()).await;
+        run_iteration(&engine, &fake, &id, Outcome::Continue).await;
+        let its = engine.store.list_iterations(&id).unwrap();
+        let thread1 = its[0].thread_id.clone().unwrap();
+        assert!(!fake.get(&thread1).info.settled, "kept for reuse");
+        assert_eq!(
+            engine.store.get_loop(&id).unwrap().unwrap().reuse_thread_id,
+            Some(thread1.clone())
+        );
+
+        // Iteration 2 continues in the same thread with a new token.
+        engine.tick().await;
+        let it2 = engine.store.open_iteration(&id).unwrap().unwrap();
+        assert_eq!(it2.thread_id.as_deref(), Some(thread1.as_str()));
+        assert_eq!(fake.count(), 1);
+        let msg = fake.get(&thread1).messages.last().unwrap().clone();
+        assert!(msg.contains("iteration **2**") && msg.contains("continuing"));
+        assert_eq!(token_from_prompt(&msg), it2.token);
+        assert_ne!(it2.token, its[0].token);
+        engine
+            .report(&it2.token, Outcome::Continue, None, false)
+            .unwrap();
+        fake.set(&thread1, |t| t.info.status = "completed".into());
+        engine.tick().await;
+
+        // Iteration 3 is the third in this thread (the default limit): settled after.
+        run_iteration(&engine, &fake, &id, Outcome::Continue).await;
+        assert_eq!(fake.count(), 1);
+        assert!(fake.get(&thread1).info.settled);
+        engine.tick().await;
         assert_eq!(fake.count(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_thread_is_not_reused() {
+        let (engine, fake, id, root) = running_loop(Guardrails::default()).await;
+        engine.tick().await;
+        let it = engine.store.open_iteration(&id).unwrap().unwrap();
+        let thread1 = it.thread_id.clone().unwrap();
+        engine
+            .report(&it.token, Outcome::Continue, None, false)
+            .unwrap();
+        fake.set(&thread1, |t| {
+            t.info.status = "completed".into();
+            t.info.item_count = Some(45);
+        });
+        engine.tick().await;
+        assert!(fake.get(&thread1).info.settled);
+        engine.tick().await;
+        assert_eq!(fake.count(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn kept_thread_released_on_pause_and_skipped_if_settled() {
+        let (engine, fake, id, root) = running_loop(Guardrails::default()).await;
+        run_iteration(&engine, &fake, &id, Outcome::Continue).await;
+        let thread1 = engine
+            .store
+            .get_loop(&id)
+            .unwrap()
+            .unwrap()
+            .reuse_thread_id
+            .unwrap();
+        engine.pause(&id).unwrap();
+        engine.tick().await;
+        assert!(fake.get(&thread1).info.settled);
+        assert!(
+            engine
+                .store
+                .get_loop(&id)
+                .unwrap()
+                .unwrap()
+                .reuse_thread_id
+                .is_none()
+        );
+
+        // A kept thread the user settled in the meantime is not reused.
+        engine.resume(&id).unwrap();
+        run_iteration(&engine, &fake, &id, Outcome::Continue).await;
+        let kept = engine
+            .store
+            .get_loop(&id)
+            .unwrap()
+            .unwrap()
+            .reuse_thread_id
+            .unwrap();
+        fake.set(&kept, |t| t.info.settled = true);
+        engine.tick().await;
+        let it = engine.store.open_iteration(&id).unwrap().unwrap();
+        assert_ne!(it.thread_id.as_deref(), Some(kept.as_str()));
+        assert_eq!(fake.count(), 3);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -833,7 +1037,9 @@ mod tests {
         let (engine, fake, id, root) = running_loop(Guardrails::default()).await;
         engine.tick().await;
         let it = engine.store.open_iteration(&id).unwrap().unwrap();
-        engine.report(&it.token, Outcome::Continue, None).unwrap();
+        engine
+            .report(&it.token, Outcome::Continue, None, false)
+            .unwrap();
         engine.stop(&id).unwrap();
         fake.set(it.thread_id.as_ref().unwrap(), |t| {
             t.info.status = "completed".into()

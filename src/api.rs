@@ -121,6 +121,9 @@ struct ReportBody {
     outcome: Outcome,
     #[serde(default)]
     summary: Option<String>,
+    /// Ask t3loop to start the next iteration in a fresh thread.
+    #[serde(default)]
+    fresh_thread: bool,
 }
 
 async fn report(
@@ -132,7 +135,7 @@ async fn report(
         .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "missing bearer token".into()))?;
     let it = s
         .engine
-        .report(token, body.outcome, body.summary)
+        .report(token, body.outcome, body.summary, body.fresh_thread)
         .map_err(|e| match e {
             ReportError::UnknownToken => ApiError(StatusCode::UNAUTHORIZED, e.to_string()),
             ReportError::NotReportable(_) => ApiError(StatusCode::BAD_REQUEST, e.to_string()),
@@ -142,7 +145,7 @@ async fn report(
     Ok(Json(json!({
         "accepted": true,
         "iteration": it.number,
-        "message": "Report recorded. t3loop will settle this thread when your turn ends. You are done.",
+        "message": "Report recorded. End your turn now. t3loop then settles this thread or sends the next iteration into it.",
     })))
 }
 

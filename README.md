@@ -6,7 +6,9 @@ t3loop does not do the work, plan it, or decide what runs in parallel. Its only
 jobs are to keep exactly one agent thread per loop running at a time, start the
 next one when the current one is finished, and stop the loop when a guardrail
 trips. All planning state lives in the project repository under `.t3loop/`, so
-every iteration starts with a clean context and rebuilds it from the files.
+any iteration can start with a clean context and rebuild it from the files.
+To avoid paying for that rebuild every time, consecutive iterations share a thread
+while it is still small (see [Thread reuse](#thread-reuse)).
 
 ## How a loop runs
 
@@ -30,12 +32,14 @@ create loop ──▶ setup thread ──(user settles it)──▶ validate .t3
    ```sh
    curl -X POST "$REPORT_URL" -H "Authorization: Bearer $TOKEN" \
         -H 'Content-Type: application/json' \
-        -d '{"outcome":"continue","summary":"…"}'
+        -d '{"outcome":"continue","summary":"…","fresh_thread":false}'
    ```
 
-   `outcome` is `continue`, `complete` (the loop stops) or `failed`.
-4. **Settle.** Once the agent's turn has ended, t3loop settles the thread and starts
-   the next iteration.
+   `outcome` is `continue`, `complete` (the loop stops) or `failed`. `fresh_thread`
+   (optional) asks for the next iteration to start in a new thread.
+4. **Settle or continue.** Once the agent's turn has ended, t3loop either sends the
+   next iteration into the same thread (with a new report token) or settles the
+   thread and starts the next iteration in a fresh one.
 
 **Questions block the loop by design.** An agent that needs the user asks in chat.
 The thread stays unsettled, so no new iteration starts. When the user answers, the
@@ -83,6 +87,27 @@ cd web && npm ci && npm run build && cd .. && cargo build --release
 For UI development, run `cargo run -- serve` and `cd web && npm run dev`; Vite proxies
 API calls to `http://127.0.0.1:7373` (override with `T3LOOP_URL`).
 
+## Thread reuse
+
+Every model call re-sends the thread's whole context, and a fresh thread first
+spends tens of thousands of tokens re-reading `.t3loop/` and the code it needs.
+So after a `continue` report t3loop keeps the thread open and starts the next
+iteration in it with a short continuation prompt, unless:
+
+- the agent reported `"fresh_thread": true` (its next task needs different code,
+  or it judges its context large);
+- the thread already ran `max_iterations_per_thread` iterations (default 3);
+- the thread has `max_thread_items` timeline items or more (default 45). Item
+  count is the only size signal t3code exposes; one item is roughly one tool call
+  or message, about 2k tokens of context on average;
+- the next iteration cannot start right away (halt, pause, stop, schedule
+  window, cooldown or throttle). A kept thread is then settled.
+
+Set `max_iterations_per_thread` to `1` for the old behaviour (fresh thread per
+iteration). The layout README also tells agents how to keep their context small:
+read only the planning files they need, use `grep` and line ranges, hand broad
+searches to subagents, and archive old journal entries.
+
 ## Guardrails
 
 Set per loop on creation or later with `PUT /v1/loops/{id}/guardrails`:
@@ -96,6 +121,8 @@ Set per loop on creation or later with `PUT /v1/loops/{id}/guardrails`:
 | `max_iterations_per_day`          | none    | Throttle: wait (don't halt) once N started in the last 24h    |
 | `manual_settle_counts_as_failure` | `false` | Count user-settled threads without a report as failures       |
 | `schedule`                        | none    | Only start iterations inside local-time windows (see below)   |
+| `max_iterations_per_thread`       | `3`     | Start a fresh thread after N iterations in one thread         |
+| `max_thread_items`                | `45`    | Start a fresh thread once the thread has N timeline items     |
 
 ### Time windows
 

@@ -105,6 +105,27 @@
   </section>
 
   <section class="stack">
+    <div>
+      <h3>Thread reuse</h3>
+      <p class="hint">
+        An iteration that reports "continue" hands its thread to the next one, so the loaded context is not
+        rebuilt. A fresh thread starts once either limit is reached or the agent asks for one. Set iterations
+        per thread to 1 for a fresh thread every time.
+      </p>
+    </div>
+    <div class="form-grid">
+      <label class="field">
+        <span>Iterations per thread</span>
+        <input type="number" min="1" placeholder="No limit" bind:value={value.max_iterations_per_thread} />
+      </label>
+      <label class="field">
+        <span>Max thread items before a fresh thread</span>
+        <input type="number" min="1" placeholder="No limit" bind:value={value.max_thread_items} />
+      </label>
+    </div>
+  </section>
+
+  <section class="stack">
     <label class="checkbox">
       <input type="checkbox" checked={!!value.schedule} onchange={(e) => toggleSchedule(e.currentTarget.checked)} />
       <span>

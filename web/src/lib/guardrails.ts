@@ -15,6 +15,8 @@ export function normalizeGuardrails(g: Guardrails): Guardrails {
     cooldown_secs: num(g.cooldown_secs) ?? 0,
     max_iterations_per_day: num(g.max_iterations_per_day),
     manual_settle_counts_as_failure: !!g.manual_settle_counts_as_failure,
+    max_iterations_per_thread: num(g.max_iterations_per_thread),
+    max_thread_items: num(g.max_thread_items),
     schedule: g.schedule
       ? {
           timezone: g.schedule.timezone.trim() || "UTC",
