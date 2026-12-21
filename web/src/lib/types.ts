@@ -62,6 +62,8 @@ export interface Iteration {
   state: IterationState;
   outcome: Outcome | null;
   summary: string | null;
+  fresh_thread: boolean;
+  thread_decision: string | null;
   created_at: string;
   reported_at: string | null;
   finished_at: string | null;

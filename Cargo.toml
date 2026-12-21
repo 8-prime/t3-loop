@@ -1,6 +1,6 @@
 [package]
 name = "t3loop"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Guardrailed agent-loop orchestration sidecar for t3code"
 license = "MIT"

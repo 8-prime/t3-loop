@@ -284,6 +284,7 @@ impl Engine {
         it.outcome = Some(outcome);
         it.summary = summary;
         it.fresh_thread = fresh_thread;
+        it.thread_decision = None;
         it.reported_at = Some(Utc::now());
         self.store.update_iteration(&it)?;
         tracing::info!(loop_id = %it.loop_id, iteration = it.number, outcome = outcome.as_str(), "iteration reported");
@@ -415,14 +416,24 @@ impl Engine {
                     return Ok(()); // let the agent finish its turn
                 }
                 let outcome = it.outcome.unwrap_or(Outcome::Continue);
-                if outcome == Outcome::Continue
-                    && l.state == LoopState::Running
-                    && self.can_reuse(l, &it, &thread)?
-                {
-                    // Keep the thread open; the next iteration continues in it.
-                    tracing::info!(loop_id = %l.id, iteration = it.number, %thread_id, "keeping thread for the next iteration");
-                    l.reuse_thread_id = Some(thread_id);
+                if outcome == Outcome::Continue {
+                    let decision = if l.state != LoopState::Running {
+                        "T3 Loop chose a new thread because the loop is not running".to_string()
+                    } else {
+                        self.thread_decision(l, &it, &thread)?
+                    };
+                    let keep = decision.starts_with("T3 Loop kept");
+                    it.thread_decision = Some(decision);
+                    if keep {
+                        tracing::info!(loop_id = %l.id, iteration = it.number, %thread_id, "keeping thread for the next iteration");
+                        l.reuse_thread_id = Some(thread_id);
+                    } else if !thread.settled {
+                        self.t3.organize(&thread_id, OrganizeAction::Settle).await?;
+                    }
                 } else if !thread.settled {
+                    it.thread_decision = Some(
+                        "T3 Loop chose a new thread because this iteration did not continue".into(),
+                    );
                     self.t3.organize(&thread_id, OrganizeAction::Settle).await?;
                 }
                 self.finish(l, it, outcome)
@@ -485,6 +496,7 @@ impl Engine {
             outcome: None,
             summary: None,
             fresh_thread: false,
+            thread_decision: None,
             created_at: now,
             reported_at: None,
             finished_at: None,
@@ -553,20 +565,31 @@ impl Engine {
     }
 
     /// Whether the next iteration may continue in the thread that just reported.
-    fn can_reuse(&self, l: &Loop, it: &Iteration, thread: &ThreadInfo) -> Result<bool> {
+    fn thread_decision(&self, l: &Loop, it: &Iteration, thread: &ThreadInfo) -> Result<String> {
         let g = &l.guardrails;
-        if it.fresh_thread || thread.settled || thread.archived {
-            return Ok(false);
+        if it.fresh_thread {
+            return Ok("Agent requested a new thread".into());
+        }
+        if thread.settled || thread.archived {
+            return Ok(
+                "T3 Loop chose a new thread because this thread was settled or archived".into(),
+            );
         }
         if let (Some(max), Some(items)) = (g.max_thread_items, thread.item_count)
             && items >= max
         {
-            return Ok(false);
+            return Ok(format!(
+                "T3 Loop chose a new thread because the thread reached its {max} item limit"
+            ));
         }
-        Ok(match g.max_iterations_per_thread {
-            Some(max) => self.store.count_iterations_on_thread(&thread.id)? < max,
-            None => true,
-        })
+        if let Some(max) = g.max_iterations_per_thread
+            && self.store.count_iterations_on_thread(&thread.id)? >= max
+        {
+            return Ok(format!(
+                "T3 Loop chose a new thread because the thread reached its {max} iteration limit"
+            ));
+        }
+        Ok("T3 Loop kept this thread for the next iteration".into())
     }
 
     /// Settle a thread kept for reuse when no iteration will continue in it.
@@ -609,6 +632,17 @@ impl Engine {
                 }
                 // Settled, archived or deleted by the user: start fresh.
                 _ => {
+                    if let Some(previous) = self
+                        .store
+                        .list_iterations(&l.id)?
+                        .into_iter()
+                        .rev()
+                        .find(|prev| prev.thread_id.as_deref() == Some(thread_id.as_str()))
+                    {
+                        let mut previous = previous;
+                        previous.thread_decision = Some("T3 Loop opened a new thread because the kept thread became unavailable before reuse".into());
+                        self.store.update_iteration(&previous)?;
+                    }
                     l.reuse_thread_id = None;
                     self.store.update_loop(l)?;
                 }
