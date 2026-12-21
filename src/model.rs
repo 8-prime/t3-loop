@@ -231,6 +231,8 @@ pub struct Iteration {
     pub summary: Option<String>,
     /// The agent asked for the next iteration to start in a fresh thread.
     pub fresh_thread: bool,
+    /// Why t3loop kept this thread or chose a fresh one for the next iteration.
+    pub thread_decision: Option<String>,
     pub created_at: DateTime<Utc>,
     pub reported_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,

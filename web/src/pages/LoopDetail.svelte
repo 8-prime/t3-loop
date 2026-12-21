@@ -203,7 +203,7 @@
             <thead>
               <tr>
                 <th style="width:3rem">#</th>
-                <th style="width:9rem">Result</th>
+                <th style="width:10rem">Result / thread</th>
                 <th>Summary</th>
                 <th style="width:9rem">Started</th>
                 <th style="width:6rem">Took</th>
@@ -219,6 +219,11 @@
                       <span class="pill {outcomeColor[it.outcome]}">{outcomeLabel[it.outcome]}</span>
                     {:else}
                       <span class="pill blue"><span class="dot pulse"></span>{iterationStatus(it)}</span>
+                    {/if}
+                    {#if it.thread_decision}
+                      <div class="muted small" style="margin-top:0.35rem">{it.thread_decision}</div>
+                    {:else if it.state === "active" && it.fresh_thread}
+                      <div class="muted small" style="margin-top:0.35rem">Agent requested a new thread</div>
                     {/if}
                   </td>
                   <td>

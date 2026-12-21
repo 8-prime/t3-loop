@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS iterations (
     outcome     TEXT,
     summary     TEXT,
     fresh_thread INTEGER NOT NULL DEFAULT 0,
+    thread_decision TEXT,
     created_at  TEXT NOT NULL,
     reported_at TEXT,
     finished_at TEXT,
@@ -70,7 +71,7 @@ const LOOP_COLS: &str = "id, name, project_id, brief, workspace_root, state, sta
     created_at, updated_at, started_at, setup_attempt, reuse_thread_id";
 
 const ITER_COLS: &str = "id, loop_id, number, thread_id, token, state, outcome, summary, \
-    created_at, reported_at, finished_at, fresh_thread";
+    created_at, reported_at, finished_at, fresh_thread, thread_decision";
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -202,7 +203,7 @@ impl Store {
     pub fn insert_iteration(&self, it: &Iteration) -> Result<()> {
         self.with(|c| {
             c.execute(
-                &format!("INSERT INTO iterations ({ITER_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)"),
+                &format!("INSERT INTO iterations ({ITER_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)"),
                 params![
                     it.id,
                     it.loop_id,
@@ -216,6 +217,7 @@ impl Store {
                     it.reported_at.map(ts),
                     it.finished_at.map(ts),
                     it.fresh_thread,
+                    it.thread_decision,
                 ],
             )
         })?;
@@ -226,7 +228,7 @@ impl Store {
         self.with(|c| {
             c.execute(
                 "UPDATE iterations SET thread_id=?2, state=?3, outcome=?4, summary=?5, \
-                 reported_at=?6, finished_at=?7, fresh_thread=?8 WHERE id=?1",
+                 reported_at=?6, finished_at=?7, fresh_thread=?8, thread_decision=?9 WHERE id=?1",
                 params![
                     it.id,
                     it.thread_id,
@@ -236,6 +238,7 @@ impl Store {
                     it.reported_at.map(ts),
                     it.finished_at.map(ts),
                     it.fresh_thread,
+                    it.thread_decision,
                 ],
             )
         })?;
@@ -364,6 +367,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             "ALTER TABLE iterations ADD COLUMN fresh_thread INTEGER NOT NULL DEFAULT 0",
         )?;
     }
+    if !has_column("iterations", "thread_decision")? {
+        conn.execute_batch("ALTER TABLE iterations ADD COLUMN thread_decision TEXT")?;
+    }
     Ok(())
 }
 
@@ -434,6 +440,7 @@ fn row_to_iteration(r: &Row<'_>) -> rusqlite::Result<Iteration> {
         reported_at: parse_opt_ts(r.get(9)?)?,
         finished_at: parse_opt_ts(r.get(10)?)?,
         fresh_thread: r.get(11)?,
+        thread_decision: r.get(12)?,
     })
 }
 
